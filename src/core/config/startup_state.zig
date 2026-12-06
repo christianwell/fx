@@ -374,6 +374,9 @@ pub const ModelOrigin = enum {
 pub const StartupStatus = struct {
     workspace_root: []u8,
     provider_endpoint: ?[]u8 = null,
+    /// The credential's missing help, naming the connection's mod or settings.json
+    /// (`auth_runtime.StatusSnapshot.missingHelpFor`). Null when a credential is set.
+    auth_help: ?[]u8 = null,
     /// Set when this folder's own `credential_source` applies in place of the
     /// gateway endpoint the top level selects.
     auth_note: ?[]u8 = null,
@@ -395,6 +398,7 @@ pub const StartupStatus = struct {
     pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
         alloc.free(self.workspace_root);
         if (self.provider_endpoint) |endpoint| alloc.free(endpoint);
+        if (self.auth_help) |help| alloc.free(help);
         if (self.auth_note) |note| alloc.free(note);
         if (self.owned_selected_model) |model| alloc.free(model);
         self.auth.deinit(alloc);
@@ -609,6 +613,8 @@ pub fn loadStartupStatusWithAuthMode(
     errdefer auth_status.deinit(alloc);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
+    const auth_help = try auth_status.missingHelpFor(alloc, .cli, definitions.get(configured_selection.provider.label()));
+    errdefer if (auth_help) |help| alloc.free(help);
     const endpoint_selected = configured_selection.provider == .gateway and settings.credential_source == .gateway_endpoint;
     const provider_endpoint: ?[]u8 = if (definitions.get(configured_selection.provider.label())) |definition|
         try alloc.dupe(u8, definition.base_url)
@@ -622,6 +628,7 @@ pub fn loadStartupStatusWithAuthMode(
     const result = StartupStatus{
         .workspace_root = workspace_root,
         .provider_endpoint = provider_endpoint,
+        .auth_help = auth_help,
         .auth_note = auth_note,
         .provider = configured_selection.provider,
         .selected_model = selected_model.value,
