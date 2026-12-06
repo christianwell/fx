@@ -29,7 +29,9 @@
 //! lookups that come before them.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const debug_trace = @import("debug_trace.zig");
+const fmt_rt = @import("fmt_rt.zig");
 const io_mod = @import("io.zig");
 const os_errors = @import("os_errors.zig");
 
@@ -41,6 +43,10 @@ const supported = switch (builtin.target.os.tag) {
     .macos, .linux => true,
     else => false,
 };
+
+/// Only the fx binary and its tests use the egress E2E gate; libfx artifacts
+/// leave it out like the other E2E test controls.
+const egress_gate_enabled = !build_options.libfx;
 
 /// How long one poll(2) waits before the connect, or `net_proxy`'s wait for
 /// a CONNECT reply, checks for cancelation.
@@ -60,7 +66,7 @@ pub fn wrap(inner: std.Io) std.Io {
     } else {
         wrapped_vtable = inner.vtable.*;
         wrapped_vtable.netConnectIp = netConnectIp;
-        wrapped_vtable.netLookup = netLookup;
+        if (comptime egress_gate_enabled) wrapped_vtable.netLookup = netLookup;
         wrapped_inner = inner.vtable;
     }
     return .{ .userdata = inner.userdata, .vtable = &wrapped_vtable };
@@ -155,11 +161,15 @@ pub const egress_log_env = "FX_TEST_EGRESS_LOG";
 /// Refuses a connection to `address` when the egress gate is on and does not
 /// list it. The web fetch tool, which connects on its own, calls it too.
 pub fn checkEgress(address: *const net.IpAddress) error{ConnectionRefused}!void {
+    if (comptime !egress_gate_enabled) return;
+    return checkEgressEnabled(address);
+}
+
+noinline fn checkEgressEnabled(address: *const net.IpAddress) error{ConnectionRefused}!void {
     const allow = io_mod.getenv(egress_allow_env) orelse return;
     var text_buf: [64]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&text_buf);
-    address.format(&writer) catch return error.ConnectionRefused;
-    const text = writer.buffered();
+    const text = formatAddress(address, &text_buf);
+    if (text.len == 0) return error.ConnectionRefused;
     var entries = std.mem.splitScalar(u8, allow, ',');
     while (entries.next()) |entry| {
         if (std.mem.eql(u8, std.mem.trim(u8, entry, " "), text)) {
@@ -171,10 +181,70 @@ pub fn checkEgress(address: *const net.IpAddress) error{ConnectionRefused}!void 
     return error.ConnectionRefused;
 }
 
+/// Formats `address` as `a.b.c.d:port` or `[canonical-ipv6]:port` (RFC 5952)
+/// through the shared `fmt_rt` formatter instead of `std.Io.net.IpAddress.format`.
+fn formatAddress(address: *const net.IpAddress, buf: *[64]u8) []const u8 {
+    switch (address.*) {
+        .ip4 => |a| return fmt_rt.bufPrint(buf, "{d}.{d}.{d}.{d}:{d}", .{
+            a.bytes[0], a.bytes[1], a.bytes[2], a.bytes[3], a.port,
+        }) catch "",
+        .ip6 => |a| {
+            const ipv4_mapped_prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+            if (std.mem.eql(u8, a.bytes[0..12], &ipv4_mapped_prefix)) {
+                return fmt_rt.bufPrint(buf, "[::ffff:{d}.{d}.{d}.{d}]:{d}", .{
+                    a.bytes[12], a.bytes[13], a.bytes[14], a.bytes[15], a.port,
+                }) catch "";
+            }
+            var groups: [8]u16 = undefined;
+            for (&groups, 0..) |*g, i| {
+                g.* = std.mem.readInt(u16, a.bytes[i * 2 ..][0..2], .big);
+            }
+            // RFC 5952: compress the longest run of two or more zero groups;
+            // on a tie, compress the first run.
+            var best_start: usize = 8;
+            var best_len: usize = 1;
+            var i: usize = 0;
+            while (i < 8) {
+                if (groups[i] != 0) {
+                    i += 1;
+                    continue;
+                }
+                const start = i;
+                while (i < 8 and groups[i] == 0) : (i += 1) {}
+                if (i - start > best_len) {
+                    best_start = start;
+                    best_len = i - start;
+                }
+            }
+            var len: usize = 0;
+            buf[len] = '[';
+            len += 1;
+            i = 0;
+            while (i < 8) {
+                if (i == best_start) {
+                    buf[len] = ':';
+                    buf[len + 1] = ':';
+                    len += 2;
+                    i += best_len;
+                    continue;
+                }
+                if (i != 0 and i != best_start + best_len) {
+                    buf[len] = ':';
+                    len += 1;
+                }
+                len += (fmt_rt.bufPrint(buf[len..], "{x}", .{groups[i]}) catch return "").len;
+                i += 1;
+            }
+            len += (fmt_rt.bufPrint(buf[len..], "]:{d}", .{a.port}) catch return "").len;
+            return buf[0..len];
+        },
+    }
+}
+
 /// Appends one line to the egress log. A line that cannot be written is
 /// dropped: the gate's decision stands either way, and the test that reads
 /// the log fails on what is missing.
-fn logEgress(comptime what: []const u8, subject: []const u8) void {
+noinline fn logEgress(what: []const u8, subject: []const u8) void {
     const path = io_mod.getenv(egress_log_env) orelse return;
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= path_buf.len) return;
@@ -183,9 +253,13 @@ fn logEgress(comptime what: []const u8, subject: []const u8) void {
     const fd = std.c.open(path_buf[0..path.len :0], .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c_uint, 0o600));
     if (fd < 0) return;
     defer _ = std.c.close(fd);
-    var line_buf: [what.len + 300]u8 = undefined;
-    const line = std.mem.print(&line_buf, what ++ "{s}\n", .{subject[0..@min(subject.len, 255)]}) catch return;
-    _ = std.c.write(fd, line.ptr, line.len);
+    const prefix = what[0..@min(what.len, 64)];
+    const subj = subject[0..@min(subject.len, 255)];
+    var line_buf: [64 + 255 + 1]u8 = undefined;
+    @memcpy(line_buf[0..prefix.len], prefix);
+    @memcpy(line_buf[prefix.len..][0..subj.len], subj);
+    line_buf[prefix.len + subj.len] = '\n';
+    _ = std.c.write(fd, &line_buf, prefix.len + subj.len + 1);
 }
 
 fn netLookup(
@@ -207,6 +281,7 @@ fn lookupGated(
     resolved: *std.Io.Queue(net.HostName.LookupResult),
     options: net.HostName.LookupOptions,
 ) net.HostName.LookupError!void {
+    if (comptime !egress_gate_enabled) return io.vtable.netLookup(io.userdata, host_name, resolved, options);
     if (io_mod.getenv(egress_allow_env) == null) return io.vtable.netLookup(io.userdata, host_name, resolved, options);
     defer resolved.close(io);
     const name = host_name.bytes;
@@ -215,13 +290,16 @@ fn lookupGated(
         return error.UnknownHostName;
     };
     if (options.family) |family| if (family != std.meta.activeTag(address)) return error.UnknownHostName;
-    resolved.putOne(io, .{ .address = address }) catch |err| switch (err) {
-        error.Closed => unreachable, // `resolved` stays open until this returns
-        error.Canceled => return error.Canceled,
-    };
+    var items: [2]net.HostName.LookupResult = undefined;
+    items[0] = .{ .address = address };
+    var count: usize = 1;
     if (options.canonical_name_buffer) |buf| {
         @memcpy(buf[0..name.len], name);
-        resolved.putOne(io, .{ .canonical_name = .{ .bytes = buf[0..name.len] } }) catch |err| switch (err) {
+        items[1] = .{ .canonical_name = .{ .bytes = buf[0..name.len] } };
+        count = 2;
+    }
+    for (items[0..count]) |item| {
+        resolved.putOne(io, item) catch |err| switch (err) {
             error.Closed => unreachable, // `resolved` stays open until this returns
             error.Canceled => return error.Canceled,
         };
@@ -1203,4 +1281,31 @@ test "the egress gate answers an IPv6 literal itself, keeps to the asked family,
     try testing.expect(std.mem.find(u8, log, "connect [::1]:8787\n") != null);
     try testing.expect(std.mem.find(u8, log, "denied connect [::1]:8788\n") != null);
     try testing.expect(std.mem.find(u8, log, "denied connect 127.0.0.1:8787\n") != null);
+}
+
+test "the egress gate formats IPv4 and IPv6 addresses like std" {
+    const cases = [_]struct { host: []const u8, port: u16, expected: []const u8 }{
+        .{ .host = "0.0.0.0", .port = 0, .expected = "0.0.0.0:0" },
+        .{ .host = "127.0.0.1", .port = 8787, .expected = "127.0.0.1:8787" },
+        .{ .host = "255.255.255.255", .port = 65535, .expected = "255.255.255.255:65535" },
+        .{ .host = "::", .port = 80, .expected = "[::]:80" },
+        .{ .host = "::1", .port = 8787, .expected = "[::1]:8787" },
+        .{ .host = "1::", .port = 80, .expected = "[1::]:80" },
+        .{ .host = "fe80::1", .port = 443, .expected = "[fe80::1]:443" },
+        .{ .host = "2001:db8:0:1::1", .port = 443, .expected = "[2001:db8:0:1::1]:443" },
+        .{ .host = "2001:0:0:1:2:0:0:1", .port = 443, .expected = "[2001::1:2:0:0:1]:443" },
+        .{ .host = "2001:db8:1:2:3:4:5:6", .port = 65535, .expected = "[2001:db8:1:2:3:4:5:6]:65535" },
+        .{ .host = "::ffff:127.0.0.1", .port = 80, .expected = "[::ffff:127.0.0.1]:80" },
+        .{ .host = "::ffff:0.0.0.0", .port = 80, .expected = "[::ffff:0.0.0.0]:80" },
+    };
+    for (cases) |case| {
+        const address = try net.IpAddress.parse(case.host, case.port);
+        var buf: [64]u8 = undefined;
+        const got = formatAddress(&address, &buf);
+        try testing.expectEqualStrings(case.expected, got);
+        var std_buf: [64]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&std_buf);
+        try address.format(&writer);
+        try testing.expectEqualStrings(writer.buffered(), got);
+    }
 }

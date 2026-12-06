@@ -11,6 +11,7 @@ const command_admission = @import("../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const secret = @import("../auth/secret.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
@@ -1576,7 +1577,7 @@ pub fn Bindings(comptime App: type) type {
                             .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
                             .configured => "Check the connection's auth in ~/.fx/settings.json.",
-                            .gateway_endpoint => "Check gateway_endpoint in your fx settings and its key file to repair this source.",
+                            .gateway_endpoint => gateway_endpoint.unavailableText(),
                         },
                     },
                 )

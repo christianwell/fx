@@ -33,13 +33,10 @@ pub fn derive(
         .configured,
         => hash.update("\x00slot\x00"),
         .gateway_endpoint => {
-            const endpoint = switch (route) {
-                .endpoint => |endpoint| endpoint,
-                .public, .unavailable => return null,
-            };
             var chat_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+            const chat = route.chatUrl(&chat_buf) orelse return null;
             hash.update("\x00endpoint\x00");
-            hash.update(endpoint.chat.copyTo(&chat_buf));
+            hash.update(chat);
         },
         .chatgpt_subscription,
         .grok_subscription,
@@ -92,7 +89,7 @@ test "credential authority uses non-secret Gateway credential slots" {
 test "a gateway endpoint identity is its chat URL" {
     const at = struct {
         fn route(origin: []const u8, overrides: types.gateway_route.Overrides) !types.GatewayRoute {
-            return .{ .endpoint = try types.gateway_route.resolve(origin, overrides) };
+            return types.gateway_route.resolve(origin, overrides);
         }
     };
     const a = derive(.gateway_endpoint, null, try at.route("http://127.0.0.1:8787", .{})).?;

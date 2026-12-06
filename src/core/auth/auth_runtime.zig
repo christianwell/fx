@@ -682,7 +682,7 @@ pub fn preparationFailureText(alloc: Allocator, provider: model_provider.Provide
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
     const label = provider_catalog.label(provider);
-    if (gateway_endpoint.failureText(err)) |text| return alloc.print("{s}: {s}", .{ label, text });
+    if (gateway_endpoint.failureText(err)) |text| return std.mem.concat(alloc, u8, &.{ label, ": ", text });
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
     const failure = classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     const normalized = preparationError(failure) orelse return alloc.print("{s} requires a new sign-in.", .{label});
@@ -3277,23 +3277,18 @@ pub const Runtime = struct {
         return credential.source;
     }
 
-    /// The selected credential is the gateway endpoint, or none is selected
-    /// and the gateway endpoint is the source that failed to load. Nothing
-    /// in this mode goes to the public gateway.
     pub fn gatewayEndpointMode(self: *const Self) bool {
-        if (self.auth_mode == .host_managed) return false;
-        if (self.selected_credential) |credential| return credential.source == .gateway_endpoint;
-        const episode = self.credential_failure orelse return false;
-        return episode.failure.source == .gateway_endpoint;
+        return gateway_endpoint.isSelected(
+            self.auth_mode == .host_managed,
+            if (self.selected_credential) |c| c.source else null,
+            if (self.credential_failure) |e| e.failure.source else null,
+            null,
+        );
     }
 
-    /// The recorded reason the gateway endpoint did not load, as text, when
-    /// it is the mode and no credential is selected.
     pub fn gatewayEndpointUnavailableText(self: *const Self) ?[]const u8 {
         if (self.selected_credential != null or !self.gatewayEndpointMode()) return null;
-        const episode = self.credential_failure orelse return gateway_endpoint.unavailableText();
-        const cause = episode.failure.cause orelse return gateway_endpoint.unavailableText();
-        return gateway_endpoint.failureText(cause) orelse gateway_endpoint.unavailableText();
+        return gateway_endpoint.unavailableMessage(if (self.credential_failure) |e| e.failure.cause else null);
     }
 
     pub fn gatewayRoute(self: *const Self) types.GatewayRoute {
@@ -5223,12 +5218,12 @@ test "a shared sign-in accepts only a stored credential with its source, account
     // A gateway endpoint key is taken only at the address the request goes to.
     const at = struct {
         fn route(origin: []const u8) !types.GatewayRoute {
-            return .{ .endpoint = try types.gateway_route.resolve(origin, .{}) };
+            return types.gateway_route.resolve(origin, .{});
         }
     };
     const endpoint = SharedSignIn.forSource(.gateway_endpoint, null, null, try at.route("http://127.0.0.1:8787")).?;
-    try std.testing.expect(endpoint.accepts(.{ .token = @constCast("t"), .source = .gateway_endpoint, .gateway_endpoint = (try at.route("http://127.0.0.1:8787")).endpoint }));
-    try std.testing.expect(!endpoint.accepts(.{ .token = @constCast("t"), .source = .gateway_endpoint, .gateway_endpoint = (try at.route("http://127.0.0.1:8788")).endpoint }));
+    try std.testing.expect(endpoint.accepts(.{ .token = @constCast("t"), .source = .gateway_endpoint, .gateway_endpoint = try at.route("http://127.0.0.1:8787") }));
+    try std.testing.expect(!endpoint.accepts(.{ .token = @constCast("t"), .source = .gateway_endpoint, .gateway_endpoint = try at.route("http://127.0.0.1:8788") }));
     try std.testing.expect(!endpoint.accepts(.{ .token = @constCast("t"), .source = .gateway_endpoint }));
 }
 
@@ -5310,7 +5305,7 @@ test "a gateway endpoint 401 reads the key file again, and a key at another addr
             try file.writeStreamingAll(io_mod.getIo(), key);
         }
     }.write;
-    const route: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const route = try types.gateway_route.resolve("http://127.0.0.1:8787", .{});
     const transport = oauth_transport.unavailable_provider;
 
     // The program that serves the endpoint rotated its key.

@@ -271,10 +271,7 @@ pub fn catalogAccessForCredentialAndAccount(
         .google_subscription => .google_subscription,
         .host_managed => unreachable,
         .configured => return .{ .public_only = .no_credential },
-        .gateway_endpoint => switch (route) {
-            .endpoint => .gateway_endpoint,
-            .public, .unavailable => return .{ .public_only = .gateway_endpoint_unavailable },
-        },
+        .gateway_endpoint => if (route.isEndpoint()) .gateway_endpoint else return .{ .public_only = .gateway_endpoint_unavailable },
         .fx_login => blk: {
             const team = team_context orelse
                 return .{ .public_only = .fx_login_team_required };
@@ -364,9 +361,8 @@ pub const Credential = struct {
     team_id: ?[]u8 = null,
     team_slug: ?[]u8 = null,
     refresh_after_ms: ?i64 = null,
-    /// The resolved address of a gateway on this machine. Held by value, so
-    /// `clone` copies it with the rest.
-    gateway_endpoint: ?types.gateway_route.Endpoint = null,
+    /// The resolved route of a gateway on this machine (4 bytes; fails closed).
+    gateway_endpoint: types.GatewayRoute = .unavailable,
 
     pub fn clone(self: Credential, alloc: std.mem.Allocator) !Credential {
         const token = try alloc.dupe(u8, self.token);
@@ -405,14 +401,8 @@ pub const Credential = struct {
         return self.account_id;
     }
 
-    /// Where this credential's gateway requests go. The only place a route
-    /// is derived from a credential.
-    /// The gateway endpoint without a resolved address is `.unavailable`, so
-    /// the one place a route is created fails closed.
     pub fn gatewayRoute(self: Credential) types.GatewayRoute {
-        if (self.source != .gateway_endpoint) return .public;
-        const endpoint = self.gateway_endpoint orelse return .unavailable;
-        return .{ .endpoint = endpoint };
+        return if (self.source == .gateway_endpoint) self.gateway_endpoint else .public;
     }
 
     pub fn needsRefreshAt(self: Credential, now_ms: i64) bool {
@@ -710,19 +700,11 @@ pub fn loadSource(
     };
 }
 
-/// The saved gateway endpoint's address and key, read from the settings and
-/// the key file. Never null: a missing or bad part is its own error. No
-/// network call.
 fn loadGatewayEndpointCredential(alloc: std.mem.Allocator) !Credential {
     if (comptime builtin.target.cpu.arch.isWasm()) return error.GatewayEndpointUnsupported;
     const config = try @import("../config/config_runtime.zig").loadGatewayEndpoint(alloc);
-    var origin_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-    const endpoint = types.gateway_route.resolve(
-        config.origin.copyTo(&origin_buf),
-        gateway_endpoint_mod.overrides(),
-    ) catch return error.GatewayEndpointBaseUrlInvalid;
-    const key = try gateway_endpoint_mod.loadKey(alloc, config);
-    return .{ .token = key, .source = .gateway_endpoint, .gateway_endpoint = endpoint };
+    const loaded = try gateway_endpoint_mod.load(alloc, config);
+    return .{ .token = loaded.key, .source = .gateway_endpoint, .gateway_endpoint = loaded.route };
 }
 
 pub fn sourceExists(
@@ -2903,14 +2885,14 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
 }
 
 test "explicit authority keeps every field of the authenticated access, the route included" {
-    const route: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const route = try types.gateway_route.resolve("http://127.0.0.1:8787", .{});
     const access = catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "endpoint-key", "team_1", null, route);
     const explicit = access.withExplicitAuthority();
     try std.testing.expectEqual(CatalogAuthority.explicit, explicit.authenticated.authority);
     try std.testing.expectEqualStrings("endpoint-key", explicit.authorizationCredential().?);
     try std.testing.expectEqualStrings("team_1", explicit.teamContext().?);
     var buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("http://127.0.0.1:8787", explicit.gatewayRoute().endpoint.base.copyTo(&buf));
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", explicit.gatewayRoute().baseUrl(&buf).?);
     try std.testing.expect(explicit.publicFallbackAfterRejection() == null);
 }
 
@@ -2921,19 +2903,19 @@ test "a credential's route is public for every source but the gateway endpoint, 
     credential.source = .gateway_endpoint;
     try std.testing.expect(credential.gatewayRoute() == .unavailable);
     credential.gateway_endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{});
-    try std.testing.expect(credential.gatewayRoute() == .endpoint);
+    try std.testing.expect(credential.gatewayRoute().isEndpoint());
     var copy = try credential.clone(std.testing.allocator);
     defer copy.deinit(std.testing.allocator);
     var buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("http://127.0.0.1:8787", copy.gatewayRoute().endpoint.base.copyTo(&buf));
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", copy.gatewayRoute().baseUrl(&buf).?);
     // Catalog access follows: an endpoint key with no address is public-only and named.
-    credential.gateway_endpoint = null;
+    credential.gateway_endpoint = .unavailable;
     try std.testing.expectEqual(CatalogPublicOnlyReason.gateway_endpoint_unavailable, catalogAccessAt(credential, 0).publicOnlyReason().?);
     try std.testing.expectEqual(Source.gateway_endpoint, catalogAccessAt(credential, 0).credentialSource().?);
 }
 
 test "a gateway endpoint the gateway refuses never falls back to the public catalog" {
-    const route: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const route = try types.gateway_route.resolve("http://127.0.0.1:8787", .{});
     const access = catalogAccessForCredential(.gateway_endpoint, "endpoint-key", null, route);
     try std.testing.expect(access == .authenticated);
     try std.testing.expect(access.publicFallbackAfterRejection() == null);
@@ -2966,5 +2948,5 @@ test "the gateway endpoint source loads its key and address from the settings an
     defer credential.deinit(std.testing.allocator);
     try std.testing.expectEqual(Source.gateway_endpoint, credential.source);
     try std.testing.expectEqualStrings("vck_loaded", credential.token);
-    try std.testing.expect(credential.gatewayRoute() == .endpoint);
+    try std.testing.expect(credential.gatewayRoute().isEndpoint());
 }

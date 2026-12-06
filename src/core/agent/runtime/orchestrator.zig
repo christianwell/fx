@@ -5074,7 +5074,7 @@ fn shouldRejectRecoveryAuthority(
 test "a gateway endpoint checkpoint resumes only at the chat URL it was made for, sent or not" {
     const route = struct {
         fn at(origin: []const u8, overrides: types.gateway_route.Overrides) !types.GatewayRoute {
-            return .{ .endpoint = try types.gateway_route.resolve(origin, overrides) };
+            return types.gateway_route.resolve(origin, overrides);
         }
     };
     const saved = try route.at("http://127.0.0.1:8787", .{});
@@ -11715,7 +11715,7 @@ fn processQueuedPromptLoop(
                 // A saved gateway endpoint that takes no connection is named
                 // by its address: its program is not running, which "Offline"
                 // and "connection refused" do not say.
-                const endpoint_down = failure_cause == .connectivity_lost and job.route == .endpoint;
+                const endpoint_down = failure_cause == .connectivity_lost and job.route.isEndpoint();
                 var endpoint_detail_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
                 const endpoint_detail = if (endpoint_down) gateway_endpoint.notAnsweringDetail(&endpoint_detail_buf, job.route) else null;
                 const failure_diagnostic = named_wait orelse if (endpoint_detail) |detail|

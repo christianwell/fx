@@ -297,7 +297,7 @@ describe("gateway endpoint", () => {
     const result = await fx(fixture, ["logout"]);
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout + result.stderr).toContain(
-      "Removed the saved gateway endpoint. Its key file is still in ~/.fx; delete it if nothing else uses it.",
+      "Removed the saved gateway endpoint. Key file left in ~/.fx.",
     );
     const settings = JSON.parse(readFileSync(join(fixture.home, ".fx", "settings.json"), "utf8"));
     expect(settings.gateway_endpoint).toBeUndefined();

@@ -1188,7 +1188,7 @@ pub fn Runtime(comptime App: type) type {
                 try writeAuthNotice(app, .{
                     .topic = "auth",
                     .tone = .neutral,
-                    .body = "The gateway endpoint is still selected. Use /provider to change it, or fx logout to remove it.",
+                    .body = "Gateway endpoint is still selected. Use /provider or fx logout to change it.",
                 });
             }
         }
@@ -3390,7 +3390,7 @@ pub fn Runtime(comptime App: type) type {
             // A gateway endpoint says what is wrong with its own settings or
             // key file, not that storage is unavailable.
             if (failure.cause) |cause| if (gateway_endpoint.failureText(cause)) |text| {
-                return alloc.print("{s}\nFix it, then press enter to retry. Your prompt is saved.", .{text});
+                return std.mem.concat(alloc, u8, &.{ text, "\nFix it, then press Enter to retry." });
             };
             const source_label = credentials.sourceLabel(failure.source);
             return switch (failure.reason) {

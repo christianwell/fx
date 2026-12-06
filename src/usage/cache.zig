@@ -38,23 +38,16 @@ pub fn identityOf(scope: report.Scope, subject: []const u8, team: []const u8, ga
     hash.update(subject);
     hash.update("\x00");
     hash.update(team);
-    switch (gateway) {
-        .public => {},
-        .endpoint => |*base| {
-            var buf: [gateway_route.max_url_bytes]u8 = undefined;
-            hash.update("\x00endpoint\x00");
-            hash.update(base.copyTo(&buf));
-        },
+    var buf: [gateway_route.max_url_bytes]u8 = undefined;
+    if (gateway.baseUrl(&buf)) |base| {
+        hash.update("\x00endpoint\x00");
+        hash.update(base);
     }
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
-/// Where a sign-in's AI Gateway requests go: today's address rules, or a
-/// gateway on this machine at an owned base URL.
-pub const Gateway = union(enum) {
-    public,
-    endpoint: gateway_route.Url,
-};
+/// Where a sign-in's AI Gateway requests go.
+pub const Gateway = gateway_route.GatewayRoute;
 
 test "a public identity hashes the bytes it hashed before routes existed" {
     // SHA-256 of "fx-usage-cache-v1\x00api_key\x00vck_key\x00" and of the
@@ -70,8 +63,8 @@ test "a public identity hashes the bytes it hashed before routes existed" {
 }
 
 test "one key at two gateway addresses is two identities" {
-    const a: Gateway = .{ .endpoint = try gateway_route.Url.init("http://127.0.0.1:8787") };
-    const b: Gateway = .{ .endpoint = try gateway_route.Url.init("http://127.0.0.1:8788") };
+    const a: Gateway = try gateway_route.resolve("http://127.0.0.1:8787", .{});
+    const b: Gateway = try gateway_route.resolve("http://127.0.0.1:8788", .{});
     const public = identityOf(.api_key, "vck_key", "", .public);
     const at_a = identityOf(.api_key, "vck_key", "", a);
     const at_b = identityOf(.api_key, "vck_key", "", b);

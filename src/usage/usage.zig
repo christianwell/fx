@@ -2030,9 +2030,9 @@ test "one key at another gateway address is another sign-in, and the first one's
     defer dashboard.deinit();
 
     var at_a = api_key;
-    at_a.gateway = .{ .endpoint = try gateway_route.Url.init("http://127.0.0.1:8787") };
+    at_a.gateway = try gateway_route.resolve("http://127.0.0.1:8787", .{});
     var at_b = api_key;
-    at_b.gateway = .{ .endpoint = try gateway_route.Url.init("http://127.0.0.1:8788") };
+    at_b.gateway = try gateway_route.resolve("http://127.0.0.1:8788", .{});
     var buf: [gateway_route.max_url_bytes]u8 = undefined;
 
     gateway.held.store(true, .release);
@@ -2042,14 +2042,14 @@ test "one key at another gateway address is another sign-in, and the first one's
     dashboard.open(at_b);
     gateway.held.store(false, .release);
     dashboard.waitForFetch();
-    try testing.expectEqualStrings("http://127.0.0.1:8787", gateway.last_gateway.?.endpoint.copyTo(&buf));
+    try testing.expectEqualStrings("http://127.0.0.1:8787", gateway.last_gateway.?.baseUrl(&buf).?);
     var shown = try dashboard.snapshot(testing.allocator);
     defer shown.deinit();
     try testing.expectEqual(@as(usize, 0), shown.of(.today).models.len);
 
     dashboard.tick();
     dashboard.waitForFetch();
-    try testing.expectEqualStrings("http://127.0.0.1:8788", gateway.last_gateway.?.endpoint.copyTo(&buf));
+    try testing.expectEqualStrings("http://127.0.0.1:8788", gateway.last_gateway.?.baseUrl(&buf).?);
     var fetched = try dashboard.snapshot(testing.allocator);
     defer fetched.deinit();
     try testing.expect(fetched.of(.today).models.len > 0);

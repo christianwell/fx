@@ -264,25 +264,21 @@ pub const PermissionSourceViews = struct {
 
 pub const GatewayEndpointSetting = union(enum) {
     absent,
-    valid: gateway_endpoint.Config,
-    invalid: gateway_endpoint.LoadError,
+    valid: types.gateway_route.LoopbackOrigin,
+    invalid,
 
     fn of(value: std.json.Value) GatewayEndpointSetting {
-        return if (gateway_endpoint.parse(value)) |config| .{ .valid = config } else |err| .{ .invalid = err };
+        return if (gateway_endpoint.parse(value)) |config| .{ .valid = config.origin } else |_| .invalid;
     }
 
     /// The base URL its requests use, from the saved object and the
-    /// environment overrides, as the loader resolves it; null unless the
-    /// object parsed. The caller owns the result.
+    /// environment overrides; null unless the object parsed. Caller owns it.
     pub fn base(self: GatewayEndpointSetting, alloc: Allocator) !?[]u8 {
-        const config = switch (self) {
-            .valid => |config| config,
+        const origin = switch (self) {
+            .valid => |origin| origin,
             .absent, .invalid => return null,
         };
-        var origin_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-        const endpoint = types.gateway_route.resolve(config.origin.copyTo(&origin_buf), gateway_endpoint.overrides()) catch return null;
-        var base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-        return try alloc.dupe(u8, endpoint.base.copyTo(&base_buf));
+        return gateway_endpoint.baseUrlAlloc(alloc, origin);
     }
 };
 
@@ -496,6 +492,13 @@ fn resolve_provider_selection(settings: *Settings) !void {
     if (settings.provider) |provider| settings.provider = try provider.bind(settings.providers orelse .{});
 }
 
+fn parseProfileSettingsObject(alloc: Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .duplicate_field_behavior = .@"error" });
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSettingsShape;
+    return parsed;
+}
+
 /// Reads profile-global and enabled-mod connection definitions. Caller owns the registry.
 pub fn loadConfiguredProviders(alloc: Allocator) !configured_provider.Registry {
     var paths = try discoverPaths(alloc, ".");
@@ -504,9 +507,8 @@ pub fn loadConfiguredProviders(alloc: Allocator) !configured_provider.Registry {
     errdefer if (settings_reg) |*reg| reg.deinit(alloc);
     if (try readOptionalUserSettingsFile(alloc, paths)) |bytes| {
         defer alloc.free(bytes);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .duplicate_field_behavior = .@"error" });
+        var parsed = try parseProfileSettingsObject(alloc, bytes);
         defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidSettingsShape;
         if (parsed.value.object.get("providers")) |definitions| {
             settings_reg = try configured_provider.Registry.parse(alloc, definitions);
         }
@@ -720,10 +722,9 @@ pub fn loadGatewayEndpoint(alloc: Allocator) !gateway_endpoint.Config {
 }
 
 fn gatewayEndpointFromSettings(alloc: Allocator, bytes: []const u8) !gateway_endpoint.Config {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err|
+    var parsed = parseProfileSettingsObject(alloc, bytes) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else error.GatewayEndpointInvalid;
     defer parsed.deinit();
-    if (parsed.value != .object) return error.GatewayEndpointInvalid;
     const object = parsed.value.object.get("gateway_endpoint") orelse return error.GatewayEndpointNotConfigured;
     return gateway_endpoint.parse(object);
 }

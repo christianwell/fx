@@ -2409,7 +2409,7 @@ fn runNonInteractiveWithDeps(
                     deps,
                     if (result.session_deleted) "Signed out of fx.\n" else "No fx login session found.\n",
                 );
-                if (endpoint_removed) try writeStdout(deps, profile_paths.displayText("Removed the saved gateway endpoint. Its key file is still in ~/.fx; delete it if nothing else uses it.\n"));
+                if (endpoint_removed) try writeStdout(deps, profile_paths.displayText("Removed the saved gateway endpoint. Key file left in ~/.fx.\n"));
             }
             if (result.remote_revocation_failed) {
                 try writeStderr(deps, if (result.retry_kept) login_flow.remote_revocation_retry_warning else login_flow.remote_revocation_warning);
@@ -2431,7 +2431,7 @@ fn runNonInteractiveWithDeps(
             configureCommandTrace(alloc);
             // It would end by saving fx_login over the endpoint.
             if (savedSourceIsGatewayEndpoint(alloc)) {
-                try writeStderr(deps, "fx teams: the gateway endpoint chooses the team; fx teams applies to the fx login\n");
+                try writeStderr(deps, "fx teams: the gateway endpoint chooses the team\n");
                 return .handled_failure;
             }
             var hangup_watch: StdoutHangupWatch = .{};
@@ -2951,14 +2951,7 @@ fn runNonInteractiveWithDeps(
                     credential.source
                 else
                     null,
-                .route = if (startup.auth_mode == .host_managed)
-                    .public
-                else if (startup.credential) |credential|
-                    credential.gatewayRoute()
-                else if (startup.gatewayEndpointMode())
-                    .unavailable
-                else
-                    .public,
+                .route = startup.gatewayRoute(),
                 .tenant = startup.gatewayTeam(),
                 .cancel_flag = &hangup_watch.cancel,
             });
@@ -4672,7 +4665,7 @@ fn modelListFailureMessage(alloc: Allocator, failure: model_catalog.Failure, pro
     if (failure.category == .transport) {
         var detail_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
         if (gateway_endpoint.notAnsweringDetail(&detail_buf, route)) |detail| {
-            return alloc.print("could not list models: {s}", .{detail});
+            return std.mem.concat(alloc, u8, &.{ "could not list models: ", detail });
         }
         return alloc.print(
             "could not list models: couldn't connect to {s}; check your network connection or firewall",
@@ -4720,7 +4713,7 @@ fn refuseUnavailableGatewayEndpoint(
         try writeJsonCommandFailureCode(alloc, deps, command, code, text);
         return true;
     }
-    const line = try alloc.print("fx {s}: {s}\n", .{ command, text });
+    const line = try std.mem.concat(alloc, u8, &.{ "fx ", command, ": ", text, "\n" });
     defer alloc.free(line);
     try writeStderr(deps, line);
     return true;
@@ -10347,7 +10340,7 @@ test "fx teams is refused while the gateway endpoint is the saved source" {
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
     try std.testing.expectEqual(RunResult.handled_failure, try runIfRequestedWithDeps(std.testing.allocator, &.{"teams"}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx teams: the gateway endpoint chooses the team; fx teams applies to the fx login\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("fx teams: the gateway endpoint chooses the team\n", capture.stderr.written());
 }
 
 test "fx logout removes the saved gateway endpoint and leaves its key file" {
@@ -10359,7 +10352,7 @@ test "fx logout removes the saved gateway endpoint and leaves its key file" {
     defer capture.deinit();
     try std.testing.expectEqual(RunResult.handled_success, try runIfRequestedWithDeps(std.testing.allocator, &.{"logout"}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings(
-        "No fx login session found.\nRemoved the saved gateway endpoint. Its key file is still in ~/.fx; delete it if nothing else uses it.\n",
+        "No fx login session found.\nRemoved the saved gateway endpoint. Key file left in ~/.fx.\n",
         capture.stdout.written(),
     );
     _ = try home.tmp.dir.statFile(io_mod.getIo(), ".fx/a.key", .{});

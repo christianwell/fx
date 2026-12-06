@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const doctor_runtime = @import("../cli/doctor_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -3248,7 +3249,7 @@ pub const ModelListSnapshot = struct {
             .authenticated_credential_rejected => "Your Gateway credential was rejected; using the public model catalog.",
             .chatgpt_subscription => "Codex models require an authenticated Codex catalog.",
             .grok_subscription => "Grok models require an authenticated Grok catalog.",
-            .gateway_endpoint_unavailable => "The gateway endpoint is selected but unavailable; fx sent no catalog request.",
+            .gateway_endpoint_unavailable => gateway_endpoint.unavailableText(),
         };
     }
 };

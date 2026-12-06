@@ -354,7 +354,7 @@ test "a gateway endpoint at another address is an authority change, a new key at
                 .source = .gateway_endpoint,
                 .account_id = null,
                 .team = null,
-                .route = .{ .endpoint = try types.gateway_route.resolve(origin, .{}) },
+                .route = try types.gateway_route.resolve(origin, .{}),
             };
         }
     };

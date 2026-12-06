@@ -403,7 +403,7 @@ fn appendAuthCheck(
     }
     if (auth.missingHelp(.cli)) |help| {
         const fix = if (auth.required_source == .gateway_endpoint)
-            profile_paths.displayText("fix gateway_endpoint in ~/.fx/settings.json or the key file it names")
+            profile_paths.displayText("check gateway_endpoint in ~/.fx/settings.json and its key file")
         else
             loginCommand(provider);
         try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = fix });
@@ -499,12 +499,12 @@ fn executableFile(path: []const u8) bool {
 }
 
 /// Adds `; endpoint=<base>` to the auth check fx just appended.
-fn appendEndpointDetail(checks: *std.ArrayList(Check), alloc: Allocator, setting: config_runtime.GatewayEndpointSetting) !void {
+noinline fn appendEndpointDetail(checks: *std.ArrayList(Check), alloc: Allocator, setting: config_runtime.GatewayEndpointSetting) !void {
     const base = (try setting.base(alloc)) orelse return;
     defer alloc.free(base);
     const last = &checks.items[checks.items.len - 1];
     if (!std.mem.eql(u8, last.name, "auth")) return;
-    const detail = try alloc.print("{s}; endpoint={s}", .{ last.detail, base });
+    const detail = try std.mem.concat(alloc, u8, &.{ last.detail, "; endpoint=", base });
     if (last.owned_detail) |owned| alloc.free(owned);
     last.detail = detail;
     last.owned_detail = detail;

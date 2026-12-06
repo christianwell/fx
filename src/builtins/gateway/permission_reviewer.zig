@@ -196,8 +196,7 @@ fn sendGatewayReview(
     }
 
     var chat_url_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-    const route = types.gateway_route.agreed(config.route, config.credential_source == .gateway_endpoint);
-    const chat_url = types.gateway_route.url(&route, .chat, config.chat_url, &chat_url_buf) catch {
+    const chat_url = types.gateway_route.resolveUrl(config.route, config.credential_source == .gateway_endpoint, .chat, config.chat_url, &chat_url_buf) catch {
         debug_trace.logf("permission", "event=auto_review_transport result=failed kind=sign_in reason=gateway_route_unavailable", .{});
         return .{ .failed = .{ .kind = .sign_in, .error_name = "gateway_route_unavailable" } };
     };
@@ -210,7 +209,7 @@ fn sendGatewayReview(
         model,
         single_transport_attempt,
         chat_url,
-        route == .endpoint,
+        config.route.isEndpoint(),
         payload,
         deadline,
         &delivery,
@@ -827,7 +826,7 @@ test "a gateway review goes to an endpoint route past the test hook, and nowhere
     try std.testing.expect(fixture.requestLine() == null);
 
     var base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-    config.route = .{ .endpoint = try types.gateway_route.resolve(try fixture.baseUrl(&base_buf), .{}) };
+    config.route = try types.gateway_route.resolve(try fixture.baseUrl(&base_buf), .{});
     switch (try sendGatewayReview(@ptrCast(&config), alloc, reviewer_model, "{}", deadline, &cancel)) {
         // The fixture answers with JSON, not a stream: only where it went matters.
         .completion => |owned| {

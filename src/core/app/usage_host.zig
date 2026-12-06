@@ -75,10 +75,7 @@ fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u
         .member => .{ .source = .fx_login, .team = renewal.team, .route = .public },
         .codex => .{ .source = .chatgpt_subscription, .account_id = renewal.account_id, .route = .public },
         .grok => .{ .source = .grok_subscription, .account_id = renewal.account_id, .route = .public },
-        .api_key => return switch (renewal.gateway) {
-            .endpoint => |base| renewEndpointKey(alloc, base, renewal.rejected),
-            .public => null,
-        },
+        .api_key => if (renewal.gateway.isEndpoint()) .{ .source = .gateway_endpoint, .route = renewal.gateway } else return null,
     };
     var stored = (auth_runtime.storedReplacement(alloc, sign_in, renewal.rejected) catch return null) orelse {
         debug_trace.logf("usage", "refused sign-in has no newer stored token scope={t}", .{renewal.scope});
@@ -86,31 +83,6 @@ fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u
     };
     defer stored.deinit(alloc);
     debug_trace.logf("usage", "refused sign-in renewed from the store scope={t}", .{renewal.scope});
-    return alloc.dupe(u8, stored.token) catch null;
-}
-
-/// The key the gateway endpoint's key file holds now, when it differs from
-/// the refused one and the settings still name the address the fetch went
-/// to. Allocated with `alloc`.
-fn renewEndpointKey(alloc: Allocator, base: types.gateway_route.Url, rejected: []const u8) ?[]u8 {
-    var stored = (credentials.loadStoredSource(alloc, .gateway_endpoint) catch |err| {
-        debug_trace.logf("usage", "gateway endpoint key not read err={s}", .{@errorName(err)});
-        return null;
-    }) orelse return null;
-    defer stored.deinit(alloc);
-    const at_same_address = switch (stored.gatewayRoute()) {
-        .endpoint => |endpoint| std.mem.eql(u8, endpoint.base.bytes[0..endpoint.base.len], base.bytes[0..base.len]),
-        .public, .unavailable => false,
-    };
-    if (!at_same_address) {
-        debug_trace.logf("usage", "gateway endpoint key not renewed reason=address_changed", .{});
-        return null;
-    }
-    if (std.mem.eql(u8, stored.token, rejected)) {
-        debug_trace.logf("usage", "gateway endpoint key not renewed reason=unchanged", .{});
-        return null;
-    }
-    debug_trace.logf("usage", "refused gateway endpoint key renewed from its key file", .{});
     return alloc.dupe(u8, stored.token) catch null;
 }
 
@@ -162,12 +134,8 @@ fn fromParts(
     label_buf: *LabelBuffer,
 ) ?usage.Credential {
     const bearer = token orelse return null;
-    const gateway: usage.Gateway = switch (route) {
-        .public => .public,
-        .endpoint => |endpoint| .{ .endpoint = endpoint.base },
-        // A selected gateway with no usable address reads no usage at all.
-        .unavailable => return null,
-    };
+    const gateway = types.gateway_route.agreed(route, source == .gateway_endpoint);
+    if (gateway == .unavailable) return null;
     return switch (source) {
         .fx_login => .{
             .scope = .member,
@@ -177,21 +145,16 @@ fn fromParts(
             .label = fmt_rt.bufPrint(label_buf, "{s} (fx login)", .{types.displayGatewayTeam(team_slug, team) orelse "no team"}) catch "fx login",
             .gateway = gateway,
         },
-        // Only an endpoint route reaches here: the agreement check below.
-        .gateway_endpoint => if (gateway == .endpoint) .{
+        .gateway_endpoint, .stored_key, .ai_gateway_api_key => .{
             .scope = .api_key,
             .bearer = bearer,
             .team = null,
             .subject = bearer,
-            .label = "API key (gateway endpoint)",
-            .gateway = gateway,
-        } else null,
-        .stored_key, .ai_gateway_api_key => if (gateway != .public) null else .{
-            .scope = .api_key,
-            .bearer = bearer,
-            .team = null,
-            .subject = bearer,
-            .label = if (source == .ai_gateway_api_key) "API key (AI_GATEWAY_API_KEY)" else "API key (stored)",
+            .label = switch (source) {
+                .gateway_endpoint => "API key (gateway endpoint)",
+                .ai_gateway_api_key => "API key (AI_GATEWAY_API_KEY)",
+                else => "API key (stored)",
+            },
             .gateway = gateway,
         },
         .chatgpt_subscription => .{
@@ -256,10 +219,7 @@ fn send(
 ) usage.FetchError!usage.Response {
     var gateway_base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
     const origin = switch (request.service) {
-        .gateway => |*gateway| switch (gateway.*) {
-            .public => client.gatewayBaseUrl(),
-            .endpoint => |*base| base.copyTo(&gateway_base_buf),
-        },
+        .gateway => |gateway| types.gateway_route.url(gateway, .base, client.gatewayBaseUrl(), &gateway_base_buf) catch return error.Unavailable,
         .vercel_api => vercelApiOrigin(),
         .chatgpt => chatgptOrigin(),
         .grok => grokOrigin(),
@@ -349,14 +309,14 @@ test "a refused /usage gateway endpoint key renews from its key file only at the
     try key_file.writeStreamingAll(io_mod.getIo(), "vck_new\n");
     key_file.close(io_mod.getIo());
 
-    const here: usage.Gateway = .{ .endpoint = try types.gateway_route.Url.init("http://127.0.0.1:8787") };
+    const here: usage.Gateway = try types.gateway_route.resolve("http://127.0.0.1:8787", .{});
     const renewed = renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_old", .team = null, .account_id = null, .gateway = here }).?;
     defer alloc.free(renewed);
     try std.testing.expectEqualStrings("vck_new", renewed);
     // The key file still holds the refused key.
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_new", .team = null, .account_id = null, .gateway = here }) == null);
     // The fetch went to another address than the settings name now.
-    const elsewhere: usage.Gateway = .{ .endpoint = try types.gateway_route.Url.init("http://127.0.0.1:8788") };
+    const elsewhere: usage.Gateway = try types.gateway_route.resolve("http://127.0.0.1:8788", .{});
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_old", .team = null, .account_id = null, .gateway = elsewhere }) == null);
 }
 
@@ -441,7 +401,7 @@ test "usage goes to the gateway its request names" {
 
     var base_buf: [64]u8 = undefined;
     const response = try send(alloc, .{
-        .service = .{ .gateway = .{ .endpoint = try types.gateway_route.Url.init(try fixture.baseUrl(&base_buf)) } },
+        .service = .{ .gateway = try types.gateway_route.resolve(try fixture.baseUrl(&base_buf), .{}) },
         .path = "/v1/report",
         .bearer = "endpoint-key",
         .team = null,
@@ -454,18 +414,18 @@ test "usage goes to the gateway its request names" {
 test "a selected gateway with no usable address reads no usage" {
     var buf: LabelBuffer = undefined;
     try std.testing.expect(fromParts(.gateway_endpoint, .unavailable, "key", null, null, null, &buf) == null);
-    const endpoint: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{});
     const mapped = fromParts(.gateway_endpoint, endpoint, "key", null, null, null, &buf).?;
     var base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("http://127.0.0.1:8787", mapped.gateway.endpoint.copyTo(&base_buf));
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", mapped.gateway.baseUrl(&base_buf).?);
 }
 
 test "a gateway endpoint key reads usage from its own address under its own label" {
     var buf: LabelBuffer = undefined;
-    const endpoint: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{});
     const mapped = fromParts(.gateway_endpoint, endpoint, "key", null, null, null, &buf).?;
     try std.testing.expectEqualStrings("API key (gateway endpoint)", mapped.label);
-    try std.testing.expect(mapped.gateway == .endpoint);
+    try std.testing.expect(mapped.gateway.isEndpoint());
     // A source and route that disagree read nothing.
     try std.testing.expect(fromParts(.gateway_endpoint, .public, "key", null, null, null, &buf) == null);
     try std.testing.expect(fromParts(.ai_gateway_api_key, endpoint, "key", null, null, null, &buf) == null);

@@ -1,17 +1,14 @@
 //! An AI Gateway on this machine: the `gateway_endpoint` settings object, the
 //! key file it names, and the text fx shows when either cannot be used. The
-//! module front door. It keeps no process-wide state; the address it parses
-//! becomes a `gateway_route` route when a credential loads.
-//!
-//! The key file is one file in fx's folder. A person or a setup tool writes it
-//! and the settings object; fx only reads them, and never writes or deletes a
-//! key file.
+//! module front door. The key file is one file in fx's folder; fx only reads
+//! it and never writes or deletes it.
 
 const std = @import("std");
 const gateway_route = @import("../shared/gateway_route.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const gateway_base_url = @import("../shared/gateway_base_url.zig");
+const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -44,9 +41,14 @@ pub const KeyFileName = struct {
 };
 
 pub const Config = struct {
-    /// The saved address with no trailing slash.
-    origin: gateway_route.Url,
+    /// The saved loopback address.
+    origin: gateway_route.LoopbackOrigin,
     key_file: KeyFileName,
+};
+
+pub const Loaded = struct {
+    key: []u8,
+    route: gateway_route.GatewayRoute,
 };
 
 pub const LoadError = error{
@@ -81,7 +83,7 @@ pub fn parse(value: std.json.Value) LoadError!Config {
     const object = value.object;
     const base_url = stringMember(object, "base_url") orelse return error.GatewayEndpointInvalid;
     const key_file = stringMember(object, "key_file") orelse return error.GatewayEndpointInvalid;
-    const origin = parseBaseUrl(base_url) orelse return error.GatewayEndpointBaseUrlInvalid;
+    const origin = gateway_route.parseLoopbackOrigin(base_url) orelse return error.GatewayEndpointBaseUrlInvalid;
     const name = try KeyFileName.init(key_file);
     return .{ .origin = origin, .key_file = name };
 }
@@ -89,32 +91,6 @@ pub fn parse(value: std.json.Value) LoadError!Config {
 fn stringMember(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const member = object.get(name) orelse return null;
     return if (member == .string) member.string else null;
-}
-
-const base_url_prefixes = [_][]const u8{ "http://127.0.0.1:", "http://[::1]:" };
-
-/// The loopback prefix `text` starts with, or null.
-fn baseUrlPrefix(text: []const u8) ?[]const u8 {
-    for (base_url_prefixes) |prefix| if (std.mem.startsWith(u8, text, prefix)) return prefix;
-    return null;
-}
-
-/// `http://127.0.0.1:<port>` or `http://[::1]:<port>` with a port from 1 to
-/// 65535 and no leading zero, and at most one trailing `/`, which is dropped.
-/// Not `localhost`, so the saved address never depends on a resolver.
-fn parseBaseUrl(text: []const u8) ?gateway_route.Url {
-    if (text.len > max_base_url_bytes) return null;
-    const prefix = baseUrlPrefix(text) orelse return null;
-    const origin = if (std.mem.endsWith(u8, text, "/")) text[0 .. text.len - 1] else text;
-    const port = origin[prefix.len..];
-    if (port.len == 0 or port.len > 5 or port[0] == '0') return null;
-    var value: u32 = 0;
-    for (port) |c| {
-        if (c < '0' or c > '9') return null;
-        value = value * 10 + (c - '0');
-    }
-    if (value > std.math.maxInt(u16)) return null;
-    return gateway_route.Url.init(origin) catch null;
 }
 
 /// One name inside fx's folder: no `/`, no `..`, no absolute path, so the
@@ -148,87 +124,102 @@ pub fn asLoadError(err: anyerror) ?LoadError {
     return null;
 }
 
-/// What fx says when the gateway endpoint is selected and no failure was
-/// recorded.
+/// Whether the gateway endpoint is the active, failed, or saved source for a
+/// Gateway session. Single owner for `StartupState` and `auth_runtime.Runtime`.
+pub fn isSelected(
+    host_managed: bool,
+    active_source: ?types.CredentialSource,
+    failed_source: ?types.CredentialSource,
+    preferred_source: ?types.CredentialSource,
+) bool {
+    if (host_managed) return false;
+    if (active_source) |source| return source == .gateway_endpoint;
+    if (failed_source) |source| if (source == .gateway_endpoint) return true;
+    return preferred_source == .gateway_endpoint;
+}
+
+/// Shared text when the gateway endpoint is selected and unavailable.
 pub fn unavailableText() []const u8 {
     return profile_paths.displayText(text_unavailable);
 }
 
+/// The failure text for `err` when it is a gateway endpoint error, otherwise
+/// `unavailableText()`.
+pub fn unavailableMessage(err: ?anyerror) []const u8 {
+    if (err) |e| if (failureText(e)) |text| return text;
+    return unavailableText();
+}
+
 /// The text for one load failure, or null for an error this module does not
-/// name. Static strings; `~/.fx` reads as `$FX_HOME` when it is set.
-pub fn failureText(err: anyerror) ?[]const u8 {
+/// name. Marked `noinline` so callers share one copy of the switch.
+pub noinline fn failureText(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.GatewayEndpointNotConfigured => profile_paths.displayText(text_not_configured),
         error.GatewayEndpointInvalid => profile_paths.displayText(text_invalid),
-        error.GatewayEndpointBaseUrlInvalid => profile_paths.displayText(text_base_url_invalid),
-        error.GatewayEndpointKeyFileNameInvalid => profile_paths.displayText(text_key_file_name_invalid),
-        error.GatewayEndpointKeyFileMissing => profile_paths.displayText(text_key_file_missing),
-        error.GatewayEndpointKeyFileNotRegular => profile_paths.displayText(text_key_file_not_regular),
-        error.GatewayEndpointKeyFileNotOwned => profile_paths.displayText(text_key_file_not_owned),
-        error.GatewayEndpointKeyFileInsecure => profile_paths.displayText(text_key_file_insecure),
-        error.GatewayEndpointKeyFileLinked => profile_paths.displayText(text_key_file_linked),
-        error.GatewayEndpointKeyFileTooLarge => profile_paths.displayText(text_key_file_too_large),
-        error.GatewayEndpointKeyFileEmpty => profile_paths.displayText(text_key_file_empty),
-        error.GatewayEndpointKeyFileMalformed => profile_paths.displayText(text_key_file_malformed),
-        error.GatewayEndpointKeyFileUnreadable => profile_paths.displayText(text_key_file_unreadable),
+        error.GatewayEndpointBaseUrlInvalid => text_base_url_invalid,
+        error.GatewayEndpointKeyFileNameInvalid => text_key_file_name_invalid,
+        error.GatewayEndpointKeyFileMissing => text_key_file_missing,
+        error.GatewayEndpointKeyFileNotRegular => text_key_file_not_regular,
+        error.GatewayEndpointKeyFileNotOwned => text_key_file_not_owned,
+        error.GatewayEndpointKeyFileInsecure => text_key_file_insecure,
+        error.GatewayEndpointKeyFileLinked => text_key_file_linked,
+        error.GatewayEndpointKeyFileTooLarge => text_key_file_too_large,
+        error.GatewayEndpointKeyFileEmpty => text_key_file_empty,
+        error.GatewayEndpointKeyFileMalformed => text_key_file_malformed,
+        error.GatewayEndpointKeyFileUnreadable => text_key_file_unreadable,
         error.GatewayEndpointUnsupported => text_unsupported,
         error.GatewayEndpointOverrideTooLong => text_override_too_long,
         else => null,
     };
 }
 
-const text_unavailable = "The gateway endpoint is selected but unavailable. Check gateway_endpoint in ~/.fx/settings.json and the key file it names; no other credential was selected.";
-const text_not_configured = "The gateway endpoint is selected, but ~/.fx/settings.json has no gateway_endpoint entry. Add one with base_url and key_file, or run your setup tool again; no other credential was selected.";
-const text_invalid = "gateway_endpoint in ~/.fx/settings.json must be an object with base_url and key_file. Fix it there; no other credential was selected.";
-const text_base_url_invalid = "gateway_endpoint.base_url must be http://127.0.0.1:<port> or http://[::1]:<port>, with no path. Fix it in ~/.fx/settings.json; no other credential was selected.";
-const text_key_file_name_invalid = "gateway_endpoint.key_file must be the name of a file in ~/.fx that ends in .key, with no folder. Fix it in ~/.fx/settings.json; no other credential was selected.";
-const text_key_file_missing = "The gateway endpoint key file is missing from ~/.fx. Write the key to the file that gateway_endpoint.key_file names, at mode 600; no other credential was selected.";
-const text_key_file_not_regular = "The gateway endpoint key file in ~/.fx must be a regular file, not a link, a folder or a pipe. Replace it with a file; no other credential was selected.";
-const text_key_file_not_owned = "The gateway endpoint key file in ~/.fx belongs to another user, so fx won't use it. Replace it with a file of your own at mode 600; no other credential was selected.";
-const text_key_file_insecure = "Other users can read the gateway endpoint key file in ~/.fx, so fx won't use it. Run chmod 600 on the file that gateway_endpoint.key_file names, and remove any access control list from it; no other credential was selected.";
-const text_key_file_linked = "The gateway endpoint key file in ~/.fx has more than one name, so fx won't use it. Replace it with a new file at mode 600; no other credential was selected.";
-const text_key_file_too_large = "The gateway endpoint key file in ~/.fx is larger than 8192 bytes. It should hold one key and nothing else; no other credential was selected.";
-const text_key_file_empty = "The gateway endpoint key file in ~/.fx is empty. Write the key to it; no other credential was selected.";
-const text_key_file_malformed = "The gateway endpoint key file in ~/.fx holds characters a key can't contain. It should hold one key on one line; no other credential was selected.";
-const text_key_file_unreadable = "fx could not read or check the gateway endpoint key file in ~/.fx. Set FX_TRACE_LOG for the failing step; no other credential was selected.";
-const text_unsupported = "The gateway endpoint is not available in this build of fx; no other credential was selected.";
-const text_override_too_long = "FX_GATEWAY_BASE_URL or FX_GATEWAY_CHAT_URL is longer than 128 bytes, so fx can't use it with the gateway endpoint. Shorten or unset it; no other credential was selected.";
+const text_unavailable = "Gateway endpoint is unavailable. Check gateway_endpoint in ~/.fx/settings.json and its key file.";
+const text_not_configured = "Gateway endpoint is not configured in ~/.fx/settings.json.";
+const text_invalid = "gateway_endpoint in ~/.fx/settings.json must have base_url and key_file.";
+const text_base_url_invalid = "gateway_endpoint.base_url must be http://127.0.0.1:<port> or http://[::1]:<port>.";
+const text_key_file_name_invalid = "gateway_endpoint.key_file must be a .key filename with no folder.";
+const text_key_file_missing = "The gateway endpoint key file is missing.";
+const text_key_file_not_regular = "Gateway endpoint key file must be a regular file.";
+const text_key_file_not_owned = "Gateway endpoint key file is owned by another user.";
+const text_key_file_insecure = "Other users can read the gateway endpoint key file; run chmod 600.";
+const text_key_file_linked = "Gateway endpoint key file must not be hard-linked.";
+const text_key_file_too_large = "Gateway endpoint key file is larger than 8192 bytes.";
+const text_key_file_empty = "Gateway endpoint key file is empty.";
+const text_key_file_malformed = "Gateway endpoint key file has invalid characters.";
+const text_key_file_unreadable = "Could not read the gateway endpoint key file.";
+const text_unsupported = "Gateway endpoint is not supported in this build.";
+const text_override_too_long = "FX_GATEWAY_BASE_URL or FX_GATEWAY_CHAT_URL is longer than 128 bytes.";
 
-/// The retry status's words while the endpoint `route` names does not take
-/// the connection, such as when the program that serves it is not running:
-/// its address, in place of "Offline", which would send the person to their
-/// network. Null for any other route, and when the words do not fit `buf`.
-pub fn notAnsweringCause(buf: []u8, route: gateway_route.GatewayRoute) ?[]const u8 {
-    const endpoint = switch (route) {
-        .endpoint => |endpoint| endpoint,
-        .public, .unavailable => return null,
-    };
+fn formatNotAnswering(buf: []u8, route: gateway_route.GatewayRoute, prefix: []const u8, suffix: []const u8) ?[]const u8 {
     var base_buf: [gateway_route.max_url_bytes]u8 = undefined;
-    return std.mem.print(buf, "Gateway endpoint {s} is not answering", .{endpoint.base.copyTo(&base_buf)}) catch null;
+    const base = route.baseUrl(&base_buf) orelse return null;
+    const total = prefix.len + base.len + suffix.len;
+    if (total > buf.len) return null;
+    @memcpy(buf[0..prefix.len], prefix);
+    @memcpy(buf[prefix.len..][0..base.len], base);
+    @memcpy(buf[prefix.len + base.len ..][0..suffix.len], suffix);
+    return buf[0..total];
 }
 
-/// The failure's words when fx stops trying the endpoint `route` names: the
-/// address and what to do. Null as for `notAnsweringCause`.
+/// The retry status's words while the endpoint `route` names does not take
+/// the connection. Null for any other route, and when the words do not fit `buf`.
+pub fn notAnsweringCause(buf: []u8, route: gateway_route.GatewayRoute) ?[]const u8 {
+    return formatNotAnswering(buf, route, "Gateway endpoint ", " is not answering");
+}
+
+/// The failure's words when fx stops trying the endpoint `route` names.
+/// Null as for `notAnsweringCause`.
 pub fn notAnsweringDetail(buf: []u8, route: gateway_route.GatewayRoute) ?[]const u8 {
-    const endpoint = switch (route) {
-        .endpoint => |endpoint| endpoint,
-        .public, .unavailable => return null,
-    };
-    var base_buf: [gateway_route.max_url_bytes]u8 = undefined;
-    return std.mem.print(
-        buf,
-        "the gateway endpoint at {s} is not answering; start the program that serves it, or change gateway_endpoint.base_url",
-        .{endpoint.base.copyTo(&base_buf)},
-    ) catch null;
+    return formatNotAnswering(buf, route, "the gateway endpoint at ", " is not answering; start it or change gateway_endpoint.base_url");
 }
 
 test "a gateway endpoint that does not answer is named by its address, and no other route is" {
     var buf: [160]u8 = undefined;
-    const route: gateway_route.GatewayRoute = .{ .endpoint = try gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const route = try gateway_route.resolve("http://127.0.0.1:8787", .{});
     try std.testing.expectEqualStrings("Gateway endpoint http://127.0.0.1:8787 is not answering", notAnsweringCause(&buf, route).?);
     var detail_buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "the gateway endpoint at http://127.0.0.1:8787 is not answering; start the program that serves it, or change gateway_endpoint.base_url",
+        "the gateway endpoint at http://127.0.0.1:8787 is not answering; start it or change gateway_endpoint.base_url",
         notAnsweringDetail(&detail_buf, route).?,
     );
     try std.testing.expect(notAnsweringCause(&buf, .public) == null);
@@ -238,7 +229,7 @@ test "a gateway endpoint that does not answer is named by its address, and no ot
     // bytes, or gives no words, so the status keeps its general cause.
     var long_base: [gateway_route.max_url_bytes]u8 = @splat('9');
     @memcpy(long_base[0.."http://127.0.0.1:".len], "http://127.0.0.1:");
-    const long_route: gateway_route.GatewayRoute = .{ .endpoint = try gateway_route.resolve(&long_base, .{ .chat_url = "http://127.0.0.1:1" }) };
+    const long_route = try gateway_route.resolve(&long_base, .{ .chat_url = "http://127.0.0.1:1" });
     if (notAnsweringCause(&buf, long_route)) |text| try std.testing.expect(text.len <= buf.len);
 }
 
@@ -262,6 +253,29 @@ fn acceptedOverride(name: []const u8) ?[]const u8 {
         .accepted => |value| value,
         .unset, .refused => null,
     };
+}
+
+/// Resolves a saved loopback origin against the environment overrides.
+pub fn resolveRoute(origin: gateway_route.LoopbackOrigin) LoadError!gateway_route.GatewayRoute {
+    var origin_buf: [gateway_route.max_url_bytes]u8 = undefined;
+    return gateway_route.resolve(origin.format(&origin_buf), overrides()) catch error.GatewayEndpointOverrideTooLong;
+}
+
+/// The resolved base URL for display in status/doctor, or null when overrides
+/// exceed the route buffer. Caller owns the returned slice.
+pub noinline fn baseUrlAlloc(alloc: Allocator, origin: gateway_route.LoopbackOrigin) Allocator.Error!?[]u8 {
+    const resolved = resolveRoute(origin) catch return null;
+    var buf: [gateway_route.max_url_bytes]u8 = undefined;
+    const base = resolved.baseUrl(&buf) orelse return null;
+    return try alloc.dupe(u8, base);
+}
+
+/// Resolves `config`'s route and loads its key in one call. Caller owns the
+/// key and frees it with `secret.zeroAndFree`.
+pub fn load(alloc: Allocator, config: Config) (Allocator.Error || LoadError)!Loaded {
+    const route = try resolveRoute(config.origin);
+    const key = try loadKey(alloc, config);
+    return .{ .key = key, .route = route };
 }
 
 /// Reads and checks the key `config` names in fx's folder. The caller owns
@@ -294,7 +308,7 @@ test "parse accepts a hand-written object and drops the trailing slash" {
     defer parsed.deinit();
     const config = try parse(parsed.value);
     var buf: [gateway_route.max_url_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("http://127.0.0.1:8787", config.origin.copyTo(&buf));
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", config.origin.format(&buf));
     try std.testing.expectEqualStrings("my-gateway.key", config.key_file.slice());
 }
 
@@ -306,7 +320,7 @@ test "parse accepts the IPv6 loopback address" {
     defer parsed.deinit();
     const config = try parse(parsed.value);
     var buf: [gateway_route.max_url_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("http://[::1]:8787", config.origin.copyTo(&buf));
+    try std.testing.expectEqualStrings("http://[::1]:8787", config.origin.format(&buf));
 }
 
 test "parse names what is wrong with the object" {
@@ -333,12 +347,16 @@ test "parse names what is wrong with the object" {
 /// hold the parser to what the schema publishes without a regex engine.
 const PatternCheck = struct {
     fn baseUrl(text: []const u8) bool {
-        const prefix = baseUrlPrefix(text) orelse return false;
+        const prefix: []const u8 = if (std.mem.startsWith(u8, text, "http://127.0.0.1:"))
+            "http://127.0.0.1:"
+        else if (std.mem.startsWith(u8, text, "http://[::1]:"))
+            "http://[::1]:"
+        else
+            return false;
         var port = text[prefix.len..];
         if (std.mem.endsWith(u8, port, "/")) port = port[0 .. port.len - 1];
         if (port.len == 0 or port.len > 5) return false;
         for (port) |c| if (!std.ascii.isDigit(c)) return false;
-        // The alternation reads as: 1-9999 with no leading zero, or 10000-65535.
         if (port[0] == '0') return false;
         const value = std.fmt.parseInt(u32, port, 10) catch return false;
         return value >= 1 and value <= 65535;
@@ -356,13 +374,12 @@ test "the parser and the published patterns agree on one table" {
         "http://[::1]",            "http://[::1]:8787/v1",     "http://[::2]:8787",      "http://[0:0:0:0:0:0:0:1]:8787",
         "http://[::1]8787",        "http://::1:8787",          "http://[::1]:8787?a",    "http://127.0.0.1:8787#a",
     };
-    for (urls) |url| {
-        try std.testing.expectEqual(PatternCheck.baseUrl(url), parseBaseUrl(url) != null);
+    for (urls) |u| {
+        try std.testing.expectEqual(PatternCheck.baseUrl(u), gateway_route.parseLoopbackOrigin(u) != null);
     }
     const names = [_][]const u8{ "a.key", "A-b_c.d.key", ".key", "-a.key", "a.KEY", "a/b.key", "a key.key", "a.key.txt" };
     const expected = [_]bool{ true, true, false, false, false, false, false, false };
     for (names, expected) |name, want| try std.testing.expectEqual(want, isKeyFileName(name));
-    // The longest name the pattern accepts: 60 characters before `.key`.
     var longest: [max_key_file_name_bytes]u8 = @splat('a');
     @memcpy(longest[max_key_file_name_bytes - 4 ..], ".key");
     try std.testing.expect(isKeyFileName(&longest));
@@ -424,7 +441,7 @@ fn fuzzDecoders(_: void, smith: *std.testing.Smith) anyerror!void {
     const bytes = input[0..@intCast(smith.slice(&input))];
     _ = validateKey(bytes) catch {};
     _ = isKeyFileName(bytes);
-    _ = parseBaseUrl(bytes);
+    _ = gateway_route.parseLoopbackOrigin(bytes);
     _ = gateway_route.resolve("http://127.0.0.1:8787", .{ .base_url = bytes }) catch {};
     _ = gateway_route.resolve(bytes, .{ .chat_url = bytes }) catch {};
     var buf: [4096]u8 = undefined;

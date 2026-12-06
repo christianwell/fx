@@ -15119,7 +15119,7 @@ test "forced auth refresh reaches later permission and tool consumers in the sam
 }
 
 fn testEndpointRoute(origin: []const u8) !types.GatewayRoute {
-    return .{ .endpoint = try types.gateway_route.resolve(origin, .{}) };
+    return types.gateway_route.resolve(origin, .{});
 }
 
 test "processQueuedPrompt replays a gateway endpoint 401 once with the key its key file holds now" {

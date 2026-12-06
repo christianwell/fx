@@ -4,6 +4,7 @@
 //! reports them.
 
 const std = @import("std");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -195,8 +196,8 @@ pub const Field = struct {
 };
 
 const gateway_endpoint_fields = [_]Field{
-    .{ .name = "base_url", .description = "The gateway's address, http://127.0.0.1:<port> or http://[::1]:<port>", .pattern = "^http://(127\\.0\\.0\\.1|\\[::1\\]):(6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3})/?$", .max_length = 23, .required = true },
-    .{ .name = "key_file", .description = "The file in fx's folder that holds the gateway's key", .pattern = "^[A-Za-z0-9][A-Za-z0-9._-]{0,59}\\.key$", .max_length = 64, .required = true },
+    .{ .name = "base_url", .description = "Loopback gateway address", .pattern = gateway_endpoint.base_url_pattern, .max_length = gateway_endpoint.max_base_url_bytes, .required = true },
+    .{ .name = "key_file", .description = "Key filename in fx's folder", .pattern = gateway_endpoint.key_file_pattern, .max_length = gateway_endpoint.max_key_file_name_bytes, .required = true },
 };
 const gateway_endpoint_field_names = [_][]const u8{ "base_url", "key_file" };
 
@@ -240,7 +241,7 @@ pub const keys = [_]Key{
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
-    .{ .name = "gateway_endpoint", .where = .profile, .kind = .object, .top_level_only = true, .extra = &.{ .fields = &gateway_endpoint_fields, .field_names = &gateway_endpoint_field_names }, .description = "An AI Gateway on this machine: its address and key file, written by hand or by a setup tool" },
+    .{ .name = "gateway_endpoint", .where = .profile, .kind = .object, .top_level_only = true, .extra = &.{ .fields = &gateway_endpoint_fields, .field_names = &gateway_endpoint_field_names }, .description = "Local AI Gateway address and key file" },
     .{ .name = "grok_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.grok" }, .description = "Older form of models.grok" },
     .{ .name = "input_appearance", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "max_agent_steps", .where = .project_safe, .kind = .integer, .extra = &.{ .minimum = 0 }, .description = "Most agent steps per turn; 0 means no limit" },
@@ -628,10 +629,7 @@ test "a mistyped gateway_endpoint member is reported like an unknown key" {
     try std.testing.expectEqual(@as(usize, 2), unknown[0].known.len);
 }
 
-// This file imports only std, so the gateway_endpoint members spell out the
-// patterns and bounds; the test keeps them equal to the parser's.
 test "the gateway_endpoint members publish the parser's patterns and bounds" {
-    const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
     try std.testing.expectEqualStrings(gateway_endpoint.base_url_pattern, gateway_endpoint_fields[0].pattern);
     try std.testing.expectEqual(@as(usize, gateway_endpoint.max_base_url_bytes), gateway_endpoint_fields[0].max_length);
     try std.testing.expectEqualStrings(gateway_endpoint.key_file_pattern, gateway_endpoint_fields[1].pattern);

@@ -754,9 +754,8 @@ fn streamAgentCompletion(
             error.SubscriptionCredentialCannotAuthorizeGateway,
         );
     }
-    const route = gateway_route.agreed(request.credential.gatewayRoute(), credential_source == .gateway_endpoint);
     var chat_url_buf: [gateway_route.max_url_bytes]u8 = undefined;
-    const chat_url = gateway_route.url(&route, .chat, agentChatUrl(), &chat_url_buf) catch |err|
+    const chat_url = gateway_route.resolveUrl(request.credential.gatewayRoute(), credential_source == .gateway_endpoint, .chat, agentChatUrl(), &chat_url_buf) catch |err|
         return agent_stream_provider_contract.failResult(err);
     const payload = request.prepared_request_body orelse
         try buildAgentRequest(alloc, request.data());
@@ -770,7 +769,7 @@ fn streamAgentCompletion(
         .model = request.model,
         .retry_count = request.retry_count,
         .chat_url = chat_url,
-        .url_is_final = route == .endpoint,
+        .url_is_final = request.credential.gatewayRoute().isEndpoint(),
         .payload = payload,
         .trace_ctx = request.trace_ctx,
         .content_capture_limit = request.content_capture_limit,
@@ -884,8 +883,7 @@ fn fetchCredits(
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");
     }
     var base_buf: [gateway_route.max_url_bytes]u8 = undefined;
-    const route = gateway_route.agreed(input.route, input.credential_source == .gateway_endpoint);
-    const base = gateway_route.url(&route, .base, gateway_client.gatewayBaseUrl(), &base_buf) catch {
+    const base = gateway_route.resolveUrl(input.route, input.credential_source == .gateway_endpoint, .base, gateway_client.gatewayBaseUrl(), &base_buf) catch {
         return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
     };
     var local_cancel = std.atomic.Value(bool).init(false);
@@ -893,7 +891,7 @@ fn fetchCredits(
         alloc,
         input.credential,
         input.tenant,
-        .{ .url = base, .url_is_final = route == .endpoint },
+        .{ .url = base, .url_is_final = input.route.isEndpoint() },
         input.cancel_flag orelse &local_cancel,
         gateway_client.fetchGatewayGetResultCancellable,
         gateway_client.sleepGatewayRetry,
@@ -1441,8 +1439,7 @@ pub fn executeGatewayWorker(
     defer alloc.free(payload);
 
     var chat_url_buf: [gateway_route.max_url_bytes]u8 = undefined;
-    const route = gateway_route.agreed(config.route, config.credential_source == .gateway_endpoint);
-    const chat_url = try gateway_route.url(&route, .chat, config.chat_url, &chat_url_buf);
+    const chat_url = try gateway_route.resolveUrl(config.route, config.credential_source == .gateway_endpoint, .chat, config.chat_url, &chat_url_buf);
     var delivery = gateway_client.DeliveryCertainty.init();
     const provider_tool_name = try selectedToolName(request.backend);
     var stream = try config.stream_fn(
@@ -1453,7 +1450,7 @@ pub fn executeGatewayWorker(
         config.model,
         @max(config.retry_count, 1),
         chat_url,
-        route == .endpoint,
+        config.route.isEndpoint(),
         payload,
         provider_tool_name,
         deadline,
@@ -2935,9 +2932,8 @@ fn fetchModelCatalogResponse(
         return .{ .http_status = .unauthorized };
     }
 
-    const route = gateway_route.agreed(access.gatewayRoute(), access.credentialSource() == .gateway_endpoint);
     var base_buf: [gateway_route.max_url_bytes]u8 = undefined;
-    const base = try gateway_route.url(&route, .base, modelCatalogBaseUrl(io_mod.getenv(gateway_base_url.env_name)), &base_buf);
+    const base = try gateway_route.resolveUrl(access.gatewayRoute(), access.credentialSource() == .gateway_endpoint, .base, modelCatalogBaseUrl(io_mod.getenv(gateway_base_url.env_name)), &base_buf);
 
     const team_path = try modelCatalogTeamPath(alloc, path, access);
     defer if (team_path) |owned| alloc.free(owned);
@@ -2954,7 +2950,7 @@ fn fetchModelCatalogResponse(
         api_key,
         gateway_team,
         model_catalog_url,
-        route == .endpoint,
+        access.gatewayRoute().isEndpoint(),
         cancel_flag orelse &never_cancelled,
         connected,
     );
@@ -4251,7 +4247,7 @@ fn installUnreachableTestHooks(map: *std.process.Environ.Map) !void {
 
 fn fixtureRoute(fixture: *gateway_client.TestModelCatalogFixture) !shared_types.GatewayRoute {
     var buf: [gateway_route.max_url_bytes]u8 = undefined;
-    return .{ .endpoint = try gateway_route.resolve(try fixture.baseUrl(&buf), .{}) };
+    return gateway_route.resolve(try fixture.baseUrl(&buf), .{});
 }
 
 fn expectFixtureRequest(fixture: *gateway_client.TestModelCatalogFixture, method_and_path: []const u8) !void {

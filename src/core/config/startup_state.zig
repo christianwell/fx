@@ -190,23 +190,25 @@ pub const StartupState = struct {
         return credential.token;
     }
 
-    /// The startup credential is the gateway endpoint, or none loaded and
-    /// the gateway endpoint is the saved or failed source. Nothing in this
-    /// mode goes to the public gateway.
     pub fn gatewayEndpointMode(self: *const StartupState) bool {
-        if (self.auth_mode == .host_managed or self.provider != .gateway) return false;
-        if (self.credential) |credential| return credential.source == .gateway_endpoint;
-        if (self.credential_load_failure) |failure| if (failure.source == .gateway_endpoint) return true;
-        return self.credential_source_preference == .gateway_endpoint;
+        if (self.provider != .gateway) return false;
+        return gateway_endpoint.isSelected(
+            self.auth_mode == .host_managed,
+            if (self.credential) |c| c.source else null,
+            if (self.credential_load_failure) |f| f.source else null,
+            self.credential_source_preference,
+        );
     }
 
-    /// What fx says instead of sending, when the gateway endpoint is the
-    /// mode and no credential loaded: the recorded failure's text, or the
-    /// general text that the gateway endpoint is selected but unavailable.
     pub fn gatewayEndpointUnavailableText(self: *const StartupState) ?[]const u8 {
         if (self.credential != null or !self.gatewayEndpointMode()) return null;
-        const failure = self.credential_load_failure orelse return gateway_endpoint.unavailableText();
-        return gateway_endpoint.failureText(failure.err) orelse gateway_endpoint.unavailableText();
+        return gateway_endpoint.unavailableMessage(if (self.credential_load_failure) |f| f.err else null);
+    }
+
+    pub fn gatewayRoute(self: *const StartupState) types.GatewayRoute {
+        if (self.auth_mode == .host_managed) return .public;
+        if (self.credential) |credential| return credential.gatewayRoute();
+        return if (self.gatewayEndpointMode()) .unavailable else .public;
     }
 
     pub fn modelCatalogAccess(self: *const StartupState) credentials.CatalogAccess {
@@ -650,7 +652,7 @@ pub fn loadStartupStatusWithAuthMode(
 fn endpointOverrideNote(alloc: Allocator, diagnostics: []const config_runtime.ConfigDiagnostic) !?[]u8 {
     for (diagnostics) |diagnostic| {
         if (diagnostic.cause != .workspace_credential_source_overrides_endpoint) continue;
-        return try alloc.print("This folder's credential_source ({s}) applies here in place of the gateway endpoint selected in your fx settings.", .{diagnostic.setting_key orelse ""});
+        return try std.mem.concat(alloc, u8, &.{ "Folder credential_source (", diagnostic.setting_key orelse "", ") overrides gateway_endpoint." });
     }
     return null;
 }

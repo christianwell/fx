@@ -3,6 +3,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
+const gateway_endpoint = @import("../../core/gateway_endpoint/gateway_endpoint.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
@@ -538,7 +539,7 @@ fn loadedCatalogStatusText(state: model_cache_runtime.ModelMenuCatalogState) ?[]
             .authenticated_credential_rejected => "Your Gateway credential was rejected; using the public model catalog.",
             .chatgpt_subscription => "Codex models require an authenticated Codex catalog.",
             .grok_subscription => "Grok models require an authenticated Grok catalog.",
-            .gateway_endpoint_unavailable => "The gateway endpoint is selected but unavailable; fx sent no catalog request.",
+            .gateway_endpoint_unavailable => gateway_endpoint.unavailableText(),
         };
     }
     if (state.access_level == .authenticated) {
@@ -554,7 +555,7 @@ fn loadedCatalogStatusText(state: model_cache_runtime.ModelMenuCatalogState) ?[]
             .google_subscription => "Using your Google AI Ultra plan",
             .host_managed => "Provider catalog: authentication is managed by the host.",
             .configured => "Provider catalog: models from profile settings.",
-            .gateway_endpoint => "Gateway catalog: authenticated with the gateway endpoint key.",
+            .gateway_endpoint => "Gateway catalog: gateway endpoint key.",
         };
     }
     return null;
